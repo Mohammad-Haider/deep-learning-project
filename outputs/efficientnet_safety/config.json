@@ -1,0 +1,31 @@
+{
+  "data": {
+    "data_root": "data",
+    "labels_csv": "data/labels_safety.csv",
+    "image_column": "image_id",
+    "score_column": "safety_score",
+    "image_extension": ".jpg",
+    "image_subdir": "final_photo_dataset",
+    "split_seed": 42,
+    "train_ratio": 0.7,
+    "val_ratio": 0.15,
+    "test_ratio": 0.15,
+    "batch_size": 32,
+    "num_workers": 4,
+    "pin_memory": true
+  },
+  "training": {
+    "arch": "efficientnet",
+    "epochs": 20,
+    "patience": 10,
+    "grad_clip_norm": 1.0,
+    "weight_decay": 0.02,
+    "backbone_lr": 0.0001,
+    "head_lr": 0.001,
+    "min_lr": 1e-06,
+    "warmup_epochs": 5,
+    "output_dir": "outputs",
+    "log_dir": "runs",
+    "checkpoint_name": "best.pt"
+  }
+}

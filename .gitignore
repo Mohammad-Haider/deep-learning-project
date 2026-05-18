@@ -1,0 +1,5 @@
+# Dataset (large images and labels)
+/data/
+
+# Model checkpoints (exceed GitHub file size limits)
+*.pt

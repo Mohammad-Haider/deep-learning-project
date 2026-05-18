@@ -1,0 +1,307 @@
+\documentclass[12pt, a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{setspace}
+\usepackage{fancyhdr}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{parskip}
+
+\graphicspath{{outputs/gradcam/}{outputs/eval/}}
+
+\onehalfspacing
+
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{Deep Learning --- Project 2}
+\lhead{Perceived Safety Prediction}
+\rfoot{Page \thepage}
+
+\hypersetup{colorlinks=true, linkcolor=blue, citecolor=blue, urlcolor=blue}
+
+\begin{document}
+
+% ─────────────────────────────────────────────────────────────────────────────
+%  COVER PAGE
+% ─────────────────────────────────────────────────────────────────────────────
+\begin{titlepage}
+    \centering
+
+    % ── Logo placeholder ─────────────────────────────────────────────────
+    % Replace the \fbox block below with your logo, e.g.:
+    % \includegraphics[width=0.35\textwidth]{logo.png}
+    \begin{figure}
+        \centering
+        \includegraphics[width=0.20\linewidth]{images.png}
+        %\caption{}
+        %\label{fig:placeholder}
+    \end{figure}
+
+    % ── Institution / course info ─────────────────────────────────────────
+    {\large Lahore University of Management Sciences (LUMS)}\\[0.4em]
+    {\large \textbf{Deep Learning --- Project}}
+
+    \vspace{1.5cm}
+
+    % ── Title block ───────────────────────────────────────────────────────
+    \rule{\textwidth}{1.5pt}\\[0.6em]
+    {\LARGE \textbf{Predicting Perceived Safety from\\[0.3em]Urban Street View Imagery}}\\[0.6em]
+    \rule{\textwidth}{1.5pt}
+
+    \vspace{0.7cm}
+    {\large \textit{Mid-Submission Report}}
+
+    \vspace{2.5cm}
+
+    % ── Authors ───────────────────────────────────────────────────────────
+    {\large \textbf{Submitted by}}\\[1em]
+    \renewcommand{\arraystretch}{1.5}
+    \begin{tabular}{ll}
+        Haider Nadeem  & \texttt{25280003}  \\
+        Huma Karim     & \texttt{25250027} \\
+        Mahnoor Imran  & \texttt{25280082} \\
+    \end{tabular}
+
+    \vfill
+    {\large \today}
+\end{titlepage}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Literature Review}
+
+Urban perception research started with Naik et al.\ \cite{naik2014streetscore}, who used
+crowdsourced pairwise comparisons of Google Street View images to build a regression model
+for perceived safety, achieving around 73\% pairwise accuracy with handcrafted features.
+Dubey et al.\ \cite{dubey2016deep} extended this with the Place Pulse 2.0 dataset
+(1.17 million pairwise comparisons and 110K images) and trained deep Siamese ResNets
+directly on the pairwise comparisons, also achieving 73\% pairwise accuracy.
+Their key finding was that pairwise training gives a much stronger supervision signal
+than regressing on absolute scores.
+
+On the architecture side, EfficientNet \cite{tan2019efficientnet} introduced compound
+scaling of CNN depth, width and resolution, giving better accuracy at the same compute
+budget. The Swin Transformer \cite{liu2021swin} brought shifted window self attention
+to vision, producing hierarchical feature maps that capture both local texture and
+global scene context. Feature Pyramid Networks \cite{lin2017fpn} combine multi scale
+convolutional feature maps with a top down pathway so predictions can use both
+fine grained detail and high level semantics simultaneously.
+
+For small labelled datasets, Kornblith et al.\ \cite{kornblith2019better} showed that
+freezing a strong ImageNet pretrained backbone and training only a small head is the
+most reliable strategy which directly informs our transfer learning approach.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Proposed Methodology and Architecture}
+
+\subsection{Problem Formulation}
+
+We treat this as a \textbf{supervised regression} problem. Given a street view image
+$x$, we predict a continuous safety score $\hat{y} \in (0,1)$ where 0 is very unsafe
+and 1 is considered very safe. We train on 357 labelled images and evaluate on a held out test
+set of 80 images.
+
+\subsection{Three-Architecture Ensemble}
+
+We train three independent models and average their predictions at inference:
+
+\begin{equation}
+\hat{y}_{\text{final}} = \frac{\hat{y}_{\text{EfficientNet}} + \hat{y}_{\text{Swin}} + \hat{y}_{\text{FPN}}}{3}
+\end{equation}
+
+This design exploits the fact that CNNs capture local texture cues differently from
+Transformers, so the ensemble errors are partially uncorrelated.
+
+\textbf{Architecture 1 --- EfficientNet-B4.}
+The frozen EfficientNet-B4 backbone (380$\times$380 input) extracts a 1792 dimension feature
+vector. A regression head maps this to the safety score:
+\[
+\text{Drop}(0.4) \to \text{FC}(1792\!\to\!512) \to \text{BN} \to \text{ReLU}
+\to \text{Drop}(0.3) \to \text{FC}(512\!\to\!1) \to \sigma
+\]
+
+\textbf{Architecture 2 --- Swin Transformer Base.}
+The frozen Swin-Base backbone (224$\times$224 input) outputs a 1024 dimension vector after
+global average pooling across four hierarchical stages. The head has no Batch Normalisation thus, more stable on small val sets:
+\[
+\text{FC}(1024\!\to\!256) \to \text{GELU} \to \text{Drop}(0.3)
+\to \text{FC}(256\!\to\!1) \to \sigma
+\]
+
+\textbf{Architecture 3 --- ResNet50 + Feature Pyramid Network.}
+The frozen ResNet50 backbone produces feature maps at four scales
+($C_2$--$C_5$, 56$\times$56 down to 7$\times$7).
+A top down FPN fuses them into pyramid levels $P_2$--$P_5$, each 256 channels.
+An attention module learns which scale matters most per image:
+\[
+\mathbf{w} = \text{softmax}\!\left(\text{Linear}\!\left([\bar{P}_2;\bar{P}_3;\bar{P}_4;\bar{P}_5]\right)\right), \quad
+\mathbf{f} = \textstyle\sum_{i=1}^{4} w_i \bar{P}_i
+\]
+The fused 256 dimension vector $\mathbf{f}$ is passed to a two layer regression head.
+
+All three models output a sigmoid bounded score and are initialised so the bias predicts
+the training set mean (0.503) from the first step, thus preventing early collapse.
+
+\begin{table}[H]
+\centering
+\caption{Trainable vs.\ frozen parameters per architecture}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Architecture} & \textbf{Trainable} & \textbf{Total} & \textbf{\% Trainable} \\
+\midrule
+EfficientNet-B4  & 919,553   & 18,468,169 & 5.0\% \\
+Swin-Base        & 262,657   & 87,005,881 & 0.3\% \\
+ResNet50-FPN     & 3,381,509 & 26,889,541 & 12.6\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Training Details}
+
+\begin{itemize}
+    \item \textbf{Loss:} Smooth L1 (Huber) loss, less sensitive to outlier scores than MSE.
+    \item \textbf{Regularisation:} MixUp i.e. $\alpha=0.10$, blends pairs of training images and
+    their labels which prevents memorisation on the tiny 357 sample training set.
+    \item \textbf{EMA:} An Exponential Moving Average of weights ($m=0.90$) is used for
+    validation and checkpointing to smooth per batch noise.
+    \item \textbf{LR schedule:} 1 epoch linear warmup then cosine decay.
+    \item \textbf{Checkpoint metric:} Best validation Pearson $r^2$.
+    \item \textbf{Inference TTA:} Each model averages predictions on the original image and
+    its horizontal flip to reduce variance at test time.
+\end{itemize}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Progress So Far}
+
+\subsection{Completed}
+
+\begin{itemize}
+    \item A stratified 70/15/15 data split is applied by binning safety scores into quintiles, ensuring balanced distributions across training, validation and test sets.
+    \item All three model architectures implemented, pretrained weights loaded, backbone frozen.
+    \item Training pipeline with MixUp, EMA, warmup + cosine LR, early stopping (patience 10).
+    \item Evaluation script reporting R\textsuperscript{2}, Pearson $r^2$, MAE, RMSE and
+    pairwise accuracy (the metric used in the baseline paper).
+    \item Ensemble inference with TTA.
+    \item GradCAM implementation for all three architectures to visualise model attention.
+    All three models trained to convergence and best checkpoints saved.
+\end{itemize}
+
+\subsection{Dataset}
+
+We work with a labelled subset of MIT Place Pulse 2.0 \cite{dubey2016deep}:
+512 images with pre computed TrueSkill safety scores in $[0,1]$, mean $= 0.503$ and
+std $= 0.281$. The full dataset has 110K images but only 512 have associated scores
+in our subset which is the primary limiting factor in our results.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Preliminary Results}
+
+\subsection{Test Set Performance}
+
+\begin{table}[H]
+\centering
+\caption{Test set results (TTA on pairwise margin $|\Delta y| \geq 0.10$, $n=80$ images)}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Architecture} & \textbf{R\textsuperscript{2}} & \textbf{Pearson $r^2$} & \textbf{MAE} & \textbf{RMSE} & \textbf{Pairwise Acc.} \\
+\midrule
+EfficientNet-B4  & $-0.005$ & $0.000$ & $0.234$ & $0.274$ & 50.2\% \\
+Swin-Base        & $+0.018$ & $0.028$ & $0.229$ & $0.271$ & 55.6\% \\
+ResNet50-FPN     & $-0.014$ & $0.005$ & $0.232$ & $0.275$ & 51.5\% \\
+\midrule
+\textbf{Ensemble}        & $\mathbf{+0.020}$ & $\mathbf{0.021}$ & $\mathbf{0.230}$ & $\mathbf{0.271}$ & \textbf{55.8\%} \\
+\midrule
+Baseline \cite{dubey2016deep} & --- & --- & --- & --- & 73.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Analysis}
+
+\textbf{Swin performed best} among single models which is 55.6\%.
+We believe the reason is that its head has no Batch Normalisation,
+making it more stable on the small validation set where BN running statistics
+are unreliable with only 75 samples.
+
+\textbf{All models converged very fast} and then overfit. Best checkpoint was achieved at epoch 1--3 for all three. This is a direct consequence of the 357 sample training set,
+even with frozen backbones and MixUp, there are not enough gradient steps for
+further improvement without memorization.
+
+
+\textbf{The 17-point gap to the baseline (73\%)} can be explained by two factors:
+\begin{itemize}
+    \item Our training set is $\approx $300$\times$ smaller (357 vs. 110K images)
+    \item The baseline uses pairwise Siamese training which is a fundamentally stronger supervision signal. Our absolute regression formulation inherits more label noise.
+\end{itemize}
+
+
+\subsection{Grad-CAM Visualisations}
+
+To inspect what the models are attending to, we ran GradCAM on the test images with
+the highest, median and lowest predicted safety scores for each architecture.
+Figure~\ref{fig:gradcam} shows example overlays for the FPN model.
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}[t]{0.95\textwidth}
+    \includegraphics[width=\linewidth]{fpn_high_safety.png}
+    \caption{High predicted safety, model attends to open sky and road surface.}
+\end{subfigure}\\[0.6em]
+\begin{subfigure}[t]{0.95\textwidth}
+    \includegraphics[width=\linewidth]{fpn_low_safety.png}
+    \caption{Low predicted safety, activation spreads across cluttered/dark regions.}
+\end{subfigure}
+\caption{ResNet50-FPN Grad-CAM overlays (red = high activation, blue = low).}
+\label{fig:gradcam}
+\end{figure}
+
+The maps show the model generally attends to plausible regions (road surface,
+sky and building facades) rather than noise. However, in a few low safety images
+activation appears on people or vehicles which raises a bias concern for real world use.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section*{Next Steps}
+
+The immediate priorities are:
+\begin{itemize}
+    \item Train on the full 110K labelled dataset to close the gap with the baseline.
+    \item Implement pairwise Siamese training which should give much stronger supervision from the existing 512 labels ($\binom{512}{2} \approx 130{,}000$ pairs).
+    \item Further GradCAM analysis for bias auditing.
+\end{itemize}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\begin{thebibliography}{9}
+
+\bibitem{naik2014streetscore}
+N.~Naik et al., ``Streetscore -- Predicting the Perceived Safety of One Million Streetscapes,''
+\textit{CVPR Workshops}, 2014.
+
+\bibitem{dubey2016deep}
+A.~Dubey et al., ``Deep Learning the City: Quantifying Urban Perception at a Global Scale,''
+\textit{ECCV}, 2016.
+
+\bibitem{tan2019efficientnet}
+M.~Tan and Q.~V.~Le, ``EfficientNet: Rethinking Model Scaling for CNNs,''
+\textit{ICML}, 2019.
+
+\bibitem{liu2021swin}
+Z.~Liu et al., ``Swin Transformer: Hierarchical Vision Transformer using Shifted Windows,''
+\textit{ICCV}, 2021.
+
+\bibitem{lin2017fpn}
+T.-Y.~Lin et al., ``Feature Pyramid Networks for Object Detection,''
+\textit{CVPR}, 2017.
+
+\bibitem{kornblith2019better}
+S.~Kornblith et al., ``Do Better ImageNet Models Transfer Better?''
+\textit{CVPR}, 2019.
+
+\end{thebibliography}
+
+\end{document}
