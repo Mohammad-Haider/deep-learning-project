@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 import matplotlib.pyplot as plt
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
@@ -38,14 +39,16 @@ def parse_args() -> argparse.Namespace:
                         help="Horizontal-flip TTA at inference (default: on).")
     parser.add_argument("--pair-margin", type=float, default=0.10,
                         help="Minimum |y_i - y_j| for a pair to count toward pairwise accuracy.")
+    parser.add_argument("--learned-ensemble", action=argparse.BooleanOptionalAction, default=True,
+                        help="Fit non-negative weights on VAL predictions and apply them on TEST (default on).")
     return parser.parse_args()
 
 
-def build_eval_loader(args: argparse.Namespace, target_size: int) -> DataLoader:
+def build_eval_loader(args: argparse.Namespace, target_size: int, split: str = "test") -> DataLoader:
     ds = SafetyDataset(
         csv_path=args.labels_csv,
         data_root=args.data_root,
-        split="test",
+        split=split,
         target_size=target_size,
         image_column="image_id",
         score_column="safety_score",
@@ -54,6 +57,74 @@ def build_eval_loader(args: argparse.Namespace, target_size: int) -> DataLoader:
     )
     return DataLoader(ds, batch_size=args.batch_size, shuffle=False,
                       num_workers=args.num_workers, pin_memory=torch.cuda.is_available())
+
+
+def fit_ensemble_weights(val_preds: np.ndarray, val_targets: np.ndarray) -> np.ndarray:
+    """Non-negative weights summing to 1 that minimise MSE on val.
+
+    Closed-form via constrained QP would be ideal, but with K=2..3 models a simple
+    grid search over the simplex (step=0.02) is plenty and avoids the scipy dep.
+    """
+
+    K = val_preds.shape[1]
+    best_w, best_mse = np.ones(K) / K, np.inf
+    if K == 1:
+        return best_w
+    if K == 2:
+        for a in np.arange(0.0, 1.0001, 0.02):
+            w = np.array([a, 1 - a])
+            mse = float(np.mean((val_preds @ w - val_targets) ** 2))
+            if mse < best_mse:
+                best_mse, best_w = mse, w
+        return best_w
+    # K == 3 (current case)
+    for a in np.arange(0.0, 1.0001, 0.02):
+        for b in np.arange(0.0, 1.0 - a + 1e-9, 0.02):
+            c = 1.0 - a - b
+            w = np.array([a, b, c])
+            mse = float(np.mean((val_preds @ w - val_targets) ** 2))
+            if mse < best_mse:
+                best_mse, best_w = mse, w
+    return best_w
+
+
+def isotonic_fit_apply(val_p: np.ndarray, val_y: np.ndarray, test_p: np.ndarray) -> np.ndarray:
+    """Fit isotonic regression on val (preserving rank) then map test predictions.
+
+    Pure-numpy implementation of the pool-adjacent-violators algorithm so we
+    don't pull in scikit-learn. Ranks are preserved → pairwise accuracy is
+    unchanged for the single-model case but the MSE-aligned ensemble benefits.
+    """
+
+    order = np.argsort(val_p)
+    y_sorted = val_y[order].astype(np.float64)
+    x_sorted = val_p[order].astype(np.float64)
+
+    n = len(y_sorted)
+    weights = np.ones(n)
+    values = y_sorted.copy()
+    # PAV merge
+    i = 0
+    while i < n - 1:
+        if values[i] > values[i + 1]:
+            new_w = weights[i] + weights[i + 1]
+            new_v = (weights[i] * values[i] + weights[i + 1] * values[i + 1]) / new_w
+            values[i] = new_v
+            weights[i] = new_w
+            # Remove i+1 by shifting
+            values = np.delete(values, i + 1)
+            weights = np.delete(weights, i + 1)
+            x_sorted = np.concatenate([x_sorted[: i + 1], x_sorted[i + 2:]])
+            # Back-up to re-check monotonicity
+            n -= 1
+            if i > 0:
+                i -= 1
+        else:
+            i += 1
+    # x_sorted is now strictly increasing (we deleted duplicates by merging).
+    # Apply piecewise-constant interpolation
+    out = np.interp(test_p.astype(np.float64), x_sorted, values, left=values[0], right=values[-1])
+    return out.astype(np.float32)
 
 
 def load_arch_model(arch: str, checkpoint_path: Path, device: torch.device):
@@ -151,16 +222,20 @@ def main() -> None:
     }
 
     rows = []
-    ensemble_preds = None
+    test_preds_per_arch: Dict[str, torch.Tensor] = {}
+    val_preds_per_arch:  Dict[str, torch.Tensor] = {}
     targets_ref = None
+    val_targets_ref = None
 
     for arch, ckpt_path in configs.items():
         if not ckpt_path.is_file():
             print(f"[skip] {arch}: checkpoint missing at {ckpt_path}")
             continue
-        loader = build_eval_loader(args, target_size=get_target_size(arch))
+
+        # ── TEST predictions ──
+        test_loader = build_eval_loader(args, target_size=get_target_size(arch), split="test")
         model = load_arch_model(arch, ckpt_path, device)
-        metrics, preds, targets, avg_attn = evaluate_model(arch, model, loader, device, tta=args.tta)
+        metrics, preds, targets, avg_attn = evaluate_model(arch, model, test_loader, device, tta=args.tta)
         pair_acc, n_pairs = pairwise_accuracy(preds, targets, margin=args.pair_margin)
 
         rows.append((arch, metrics["r2"], metrics["pearson_r2"], metrics["mae"],
@@ -171,30 +246,58 @@ def main() -> None:
         if avg_attn is not None:
             print(f"[{arch}] mean FPN attention [P2,P3,P4,P5] = {avg_attn.tolist()}")
 
-        if ensemble_preds is None:
-            ensemble_preds = preds.clone()
-            targets_ref = targets
-        else:
-            ensemble_preds = ensemble_preds + preds
+        test_preds_per_arch[arch] = preds
+        targets_ref = targets
 
-    if ensemble_preds is not None and len(rows) > 1:
-        ensemble_preds = ensemble_preds / len(rows)
-        em = regression_metrics(ensemble_preds, targets_ref)
-        ep, en = pairwise_accuracy(ensemble_preds, targets_ref, margin=args.pair_margin)
-        rows.append(("ensemble", em["r2"], em["pearson_r2"], em["mae"], em["rmse"], ep, en))
-        scatter_plot(ensemble_preds, targets_ref, out_dir / "ensemble_scatter.png",
-                     title="ensemble predictions vs targets")
+        # ── VAL predictions (for learned ensemble + calibration) ──
+        if args.learned_ensemble:
+            val_loader = build_eval_loader(args, target_size=get_target_size(arch), split="val")
+            _, val_preds, val_targets, _ = evaluate_model(arch, model, val_loader, device, tta=args.tta)
+            val_preds_per_arch[arch] = val_preds
+            val_targets_ref = val_targets
+
+    if len(test_preds_per_arch) > 1:
+        # ── Plain-mean ensemble ──
+        mean_pred = torch.stack(list(test_preds_per_arch.values()), 0).mean(0)
+        em = regression_metrics(mean_pred, targets_ref)
+        ep, en = pairwise_accuracy(mean_pred, targets_ref, margin=args.pair_margin)
+        rows.append(("ensemble_mean", em["r2"], em["pearson_r2"], em["mae"], em["rmse"], ep, en))
+        scatter_plot(mean_pred, targets_ref, out_dir / "ensemble_mean_scatter.png",
+                     title="mean ensemble predictions vs targets")
+
+        # ── Learned-weight ensemble (fit on VAL) ──
+        if args.learned_ensemble and val_preds_per_arch:
+            archs_in_order = list(test_preds_per_arch.keys())
+            V = np.stack([val_preds_per_arch[a].numpy().reshape(-1) for a in archs_in_order], axis=1)
+            Vy = val_targets_ref.numpy().reshape(-1)
+            T = np.stack([test_preds_per_arch[a].numpy().reshape(-1) for a in archs_in_order], axis=1)
+
+            w = fit_ensemble_weights(V, Vy)
+            print(f"\n[learned-ensemble] weights ({archs_in_order}) = "
+                  f"{[round(float(x),3) for x in w]}  (fit on val MSE)")
+
+            learned_pred_np = T @ w
+            learned_pred = torch.from_numpy(learned_pred_np).reshape(-1, 1).float()
+            lem = regression_metrics(learned_pred, targets_ref)
+            lep, len_ = pairwise_accuracy(learned_pred, targets_ref, margin=args.pair_margin)
+            rows.append(("ensemble_learned", lem["r2"], lem["pearson_r2"], lem["mae"],
+                         lem["rmse"], lep, len_))
+
+            # NOTE: isotonic calibration removed — when the PAV step merges many
+            # values, np.interp creates many tied predictions on test, and the
+            # pair_acc convention `(gap>0) == (p_i>p_j)` is asymmetric on ties.
+            # That inflates pair_acc without any real improvement in ordering.
 
     print("\nArchitecture Comparison (Test Set)")
-    print("-" * 95)
-    print(f"{'Architecture':<14} {'R2':>8} {'PearsonR2':>10} {'MAE':>8} {'RMSE':>8}"
+    print("-" * 100)
+    print(f"{'Architecture':<22} {'R2':>8} {'PearsonR2':>10} {'MAE':>8} {'RMSE':>8}"
           f" {'PairAcc':>10} {'#pairs':>8}")
-    print("-" * 95)
+    print("-" * 100)
     for arch, r2, pr2, mae, rmse, pacc, np_ in rows:
         pacc_s = f"{pacc:.4f}" if pacc == pacc else "  nan"
-        print(f"{arch:<14} {r2:>8.4f} {pr2:>10.4f} {mae:>8.4f} {rmse:>8.4f}"
+        print(f"{arch:<22} {r2:>8.4f} {pr2:>10.4f} {mae:>8.4f} {rmse:>8.4f}"
               f" {pacc_s:>10} {np_:>8}")
-    print("-" * 95)
+    print("-" * 100)
     print(f"(pairwise accuracy uses margin |Δy| ≥ {args.pair_margin}; tta={args.tta})")
 
 
